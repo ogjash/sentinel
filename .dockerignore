@@ -1,0 +1,15 @@
+.git
+.venv
+__pycache__
+*.py[cod]
+*.egg-info
+.env
+.env.*
+!.env.example
+data
+.pytest_cache
+.mypy_cache
+.ruff_cache
+tests
+loadtest
+idea.pdf

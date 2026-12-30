@@ -24,4 +24,4 @@ data/
 htmlcov/
 .vscode/
 
-.pdf
+*.pdf

@@ -4,7 +4,6 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from pathlib import Path
 
 from services.db import connect, initialize_database
 from services.provider.mock import (
@@ -67,69 +66,65 @@ class CircuitBreaker:
 
 
 def _claim_payment(
-    database_path: str | Path,
+    database_url: str | None,
     settings: WorkerSettings,
     now: float,
 ) -> dict[str, object] | None:
-    with connect(database_path) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with connect(database_url) as connection:
         row = connection.execute(
             """
             SELECT * FROM payments
             WHERE status = 'pending'
-              AND next_attempt_at <= ?
-              AND (lease_until IS NULL OR lease_until <= ?)
+              AND next_attempt_at <= %s
+              AND (lease_until IS NULL OR lease_until <= %s)
             ORDER BY created_at, id
             LIMIT 1
+            FOR UPDATE SKIP LOCKED
             """,
             (now, now),
         ).fetchone()
         if row is None:
-            connection.commit()
             return None
 
-        connection.execute(
+        claimed = connection.execute(
             """
             UPDATE payments
-            SET attempts = attempts + 1, lease_until = ?
-            WHERE id = ? AND status = 'pending'
+            SET attempts = attempts + 1, lease_until = %s
+            WHERE id = %s AND status = 'pending'
+            RETURNING *
             """,
             (now + settings.lease_seconds, row["id"]),
-        )
-        claimed = dict(row)
-        claimed["attempts"] = row["attempts"] + 1
-        connection.commit()
-        return claimed
+        ).fetchone()
+        return dict(claimed) if claimed is not None else None
 
 
-def _release_claim(database_path: str | Path, payment_id: str) -> None:
-    with connect(database_path) as connection:
+def _release_claim(database_url: str | None, payment_id: str) -> None:
+    with connect(database_url) as connection:
         connection.execute(
             """
             UPDATE payments
-            SET attempts = MAX(attempts - 1, 0), lease_until = NULL
-            WHERE id = ? AND status = 'pending'
+            SET attempts = GREATEST(attempts - 1, 0), lease_until = NULL
+            WHERE id = %s AND status = 'pending'
             """,
             (payment_id,),
         )
 
 
 def _finish_payment(
-    database_path: str | Path,
+    database_url: str | None,
     payment_id: str,
     result: ProviderResult,
 ) -> None:
     new_status = "succeeded" if result.outcome == "succeeded" else "failed"
     detail = "provider charge completed" if new_status == "succeeded" else "provider declined charge"
     now = time.time()
-    with connect(database_path) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with connect(database_url) as connection:
         updated = connection.execute(
             """
             UPDATE payments
-            SET status = ?, updated_at = ?, lease_until = NULL,
-                provider_reference = ?, last_error = NULL
-            WHERE id = ? AND status = 'pending'
+            SET status = %s, updated_at = %s, lease_until = NULL,
+                provider_reference = %s, last_error = NULL
+            WHERE id = %s AND status = 'pending'
             """,
             (new_status, now, result.reference, payment_id),
         )
@@ -137,15 +132,14 @@ def _finish_payment(
             connection.execute(
                 """
                 INSERT INTO payment_events (payment_id, status, occurred_at, detail)
-                VALUES (?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s)
                 """,
                 (payment_id, new_status, now, detail),
             )
-        connection.commit()
 
 
 def _schedule_retry(
-    database_path: str | Path,
+    database_url: str | None,
     payment_id: str,
     attempts: int,
     error: ProviderError,
@@ -159,28 +153,28 @@ def _schedule_retry(
             settings.retry_base_seconds * (2 ** (attempts - 1)),
             settings.retry_max_seconds,
         )
-    with connect(database_path) as connection:
+    with connect(database_url) as connection:
         connection.execute(
             """
             UPDATE payments
-            SET updated_at = ?, next_attempt_at = ?, lease_until = NULL, last_error = ?
-            WHERE id = ? AND status = 'pending'
+            SET updated_at = %s, next_attempt_at = %s, lease_until = NULL, last_error = %s
+            WHERE id = %s AND status = 'pending'
             """,
             (now, now + delay, str(error), payment_id),
         )
 
 
 def process_one(
-    database_path: str | Path,
+    database_url: str | None,
     provider: MockProvider,
     breaker: CircuitBreaker,
     settings: WorkerSettings = WorkerSettings(),
 ) -> bool:
-    payment = _claim_payment(database_path, settings, time.time())
+    payment = _claim_payment(database_url, settings, time.time())
     if payment is None:
         return False
     if not breaker.allow_request():
-        _release_claim(database_path, str(payment["id"]))
+        _release_claim(database_url, str(payment["id"]))
         return False
 
     payment_id = str(payment["id"])
@@ -199,7 +193,7 @@ def process_one(
             error,
         )
         _schedule_retry(
-            database_path,
+            database_url,
             payment_id,
             int(payment["attempts"]),
             error,
@@ -207,24 +201,24 @@ def process_one(
         )
     else:
         breaker.record_success()
-        _finish_payment(database_path, payment_id, result)
+        _finish_payment(database_url, payment_id, result)
     return True
 
 
 def reconcile_once(
-    database_path: str | Path,
+    database_url: str | None,
     provider: MockProvider,
     settings: WorkerSettings = WorkerSettings(),
 ) -> int:
     now = time.time()
-    with connect(database_path) as connection:
+    with connect(database_url) as connection:
         stuck = connection.execute(
             """
             SELECT id FROM payments
             WHERE status = 'pending'
-              AND attempts >= ?
-              AND next_attempt_at <= ?
-              AND (lease_until IS NULL OR lease_until <= ?)
+              AND attempts >= %s
+              AND next_attempt_at <= %s
+              AND (lease_until IS NULL OR lease_until <= %s)
             ORDER BY updated_at
             """,
             (settings.max_attempts, now, now),
@@ -235,14 +229,14 @@ def reconcile_once(
         payment_id = str(row["id"])
         result = provider.lookup(payment_id)
         if result is not None:
-            _finish_payment(database_path, payment_id, result)
+            _finish_payment(database_url, payment_id, result)
         else:
-            with connect(database_path) as connection:
+            with connect(database_url) as connection:
                 connection.execute(
                     """
                     UPDATE payments
-                    SET attempts = 0, next_attempt_at = ?, updated_at = ?
-                    WHERE id = ? AND status = 'pending'
+                    SET attempts = 0, next_attempt_at = %s, updated_at = %s
+                    WHERE id = %s AND status = 'pending'
                     """,
                     (now, now, payment_id),
                 )
@@ -251,7 +245,7 @@ def reconcile_once(
 
 
 def run_worker(
-    database_path: str | Path,
+    database_url: str | None,
     provider: MockProvider,
     settings: WorkerSettings = WorkerSettings(),
     poll_interval_seconds: float = 0.2,
@@ -262,10 +256,10 @@ def run_worker(
     )
     last_reconciliation = 0.0
     while True:
-        processed = process_one(database_path, provider, breaker, settings)
+        processed = process_one(database_url, provider, breaker, settings)
         now = time.monotonic()
         if now - last_reconciliation >= settings.reconciliation_interval_seconds:
-            reconciled = reconcile_once(database_path, provider, settings)
+            reconciled = reconcile_once(database_url, provider, settings)
             if reconciled:
                 LOGGER.info("Reconciled %s pending payment(s)", reconciled)
             last_reconciliation = now
@@ -278,15 +272,15 @@ def main() -> None:
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    database_path = Path(os.environ.get("PAYMENT_DB_PATH", "data/payments.sqlite3"))
-    initialize_database(database_path)
-    provider = MockProvider(database_path)
+    database_url = os.environ.get("DATABASE_URL")
+    initialize_database(database_url)
+    provider = MockProvider(database_url)
     LOGGER.info(
         "Starting payment worker (provider mode=%s, breaker=%s)",
         provider.mode,
         "enabled",
     )
-    run_worker(database_path, provider)
+    run_worker(database_url, provider)
 
 
 if __name__ == "__main__":

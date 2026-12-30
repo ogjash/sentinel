@@ -5,7 +5,6 @@ import time
 import uuid
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
 
 from services.db import connect
 
@@ -40,12 +39,12 @@ class ProviderResult:
 class MockProvider:
     def __init__(
         self,
-        database_path: str | Path,
+        database_url: str | None = None,
         mode: ProviderMode | str | None = None,
         delay_seconds: float | None = None,
         timeout_seconds: float | None = None,
     ) -> None:
-        self.database_path = Path(database_path)
+        self.database_url = database_url
         self.mode = ProviderMode(mode or os.environ.get("MOCK_PROVIDER_MODE", "success"))
         self.delay_seconds = (
             delay_seconds
@@ -94,12 +93,12 @@ class MockProvider:
         return result
 
     def lookup(self, idempotency_key: str) -> ProviderResult | None:
-        with connect(self.database_path) as connection:
+        with connect(self.database_url) as connection:
             row = connection.execute(
                 """
                 SELECT outcome, provider_reference
                 FROM mock_provider_results
-                WHERE idempotency_key = ?
+                WHERE idempotency_key = %s
                 """,
                 (idempotency_key,),
             ).fetchone()
@@ -108,13 +107,13 @@ class MockProvider:
         return ProviderResult(outcome=row["outcome"], reference=row["provider_reference"])
 
     def _save_result(self, idempotency_key: str, result: ProviderResult) -> ProviderResult:
-        with connect(self.database_path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with connect(self.database_url) as connection:
             connection.execute(
                 """
-                INSERT OR IGNORE INTO mock_provider_results (
+                INSERT INTO mock_provider_results (
                     idempotency_key, outcome, provider_reference, processed_at
-                ) VALUES (?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s)
+                ON CONFLICT (idempotency_key) DO NOTHING
                 """,
                 (idempotency_key, result.outcome, result.reference, time.time()),
             )
@@ -122,11 +121,10 @@ class MockProvider:
                 """
                 SELECT outcome, provider_reference
                 FROM mock_provider_results
-                WHERE idempotency_key = ?
+                WHERE idempotency_key = %s
                 """,
                 (idempotency_key,),
             ).fetchone()
-            connection.commit()
         if stored is None:
             raise RuntimeError("mock provider result was not persisted")
         return ProviderResult(stored["outcome"], stored["provider_reference"])

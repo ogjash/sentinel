@@ -2,20 +2,16 @@ from __future__ import annotations
 
 import os
 import re
-import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Annotated, AsyncGenerator
 
+import psycopg
 from fastapi import FastAPI, Header, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from services.db import connect, initialize_database
-
-
-DEFAULT_DATABASE_PATH = Path(os.environ.get("PAYMENT_DB_PATH", "data/payments.sqlite3"))
+from services.db import DEFAULT_DATABASE_URL, connect, initialize_database
 
 
 class PaymentRequest(BaseModel):
@@ -49,12 +45,15 @@ class PaymentEventResponse(BaseModel):
     detail: str | None = None
 
 
-def create_app(database_path: str | Path = DEFAULT_DATABASE_PATH) -> FastAPI:
-    resolved_database_path = Path(database_path)
+def create_app(database_url: str | None = None) -> FastAPI:
+    resolved_database_url = database_url or os.environ.get(
+        "DATABASE_URL",
+        DEFAULT_DATABASE_URL,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
-        initialize_database(resolved_database_path)
+        initialize_database(resolved_database_url)
         yield
 
     app = FastAPI(
@@ -62,7 +61,7 @@ def create_app(database_path: str | Path = DEFAULT_DATABASE_PATH) -> FastAPI:
         version="0.1.0",
         lifespan=lifespan,
     )
-    app.state.database_path = resolved_database_path
+    app.state.database_url = resolved_database_url
 
     @app.get("/health/live")
     def liveness() -> dict[str, str]:
@@ -71,9 +70,9 @@ def create_app(database_path: str | Path = DEFAULT_DATABASE_PATH) -> FastAPI:
     @app.get("/health/ready")
     def readiness() -> dict[str, str]:
         try:
-            with connect(app.state.database_path) as connection:
+            with connect(app.state.database_url) as connection:
                 connection.execute("SELECT 1").fetchone()
-        except sqlite3.Error as error:
+        except psycopg.Error as error:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="database is unavailable",
@@ -99,36 +98,15 @@ def create_app(database_path: str | Path = DEFAULT_DATABASE_PATH) -> FastAPI:
         now = time.time()
         payment_id = str(uuid.uuid4())
         try:
-            with connect(app.state.database_path) as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                existing = connection.execute(
-                    "SELECT * FROM payments WHERE idempotency_key = ?",
-                    (key,),
-                ).fetchone()
-                if existing is not None:
-                    if (
-                        existing["amount_minor"] != request.amount_minor
-                        or existing["currency"] != request.currency
-                    ):
-                        connection.rollback()
-                        raise HTTPException(
-                            status_code=status.HTTP_409_CONFLICT,
-                            detail="Idempotency-Key was already used with different payment details",
-                        )
-                    connection.commit()
-                    response.status_code = (
-                        status.HTTP_202_ACCEPTED
-                        if existing["status"] == "pending"
-                        else status.HTTP_200_OK
-                    )
-                    return PaymentResponse(**dict(existing))
-
-                connection.execute(
+            with connect(app.state.database_url) as connection:
+                payment = connection.execute(
                     """
                     INSERT INTO payments (
                         id, idempotency_key, amount_minor, currency, status,
                         created_at, updated_at, next_attempt_at
-                    ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
+                    ) VALUES (%s, %s, %s, %s, 'pending', %s, %s, %s)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    RETURNING *
                     """,
                     (
                         payment_id,
@@ -139,20 +117,40 @@ def create_app(database_path: str | Path = DEFAULT_DATABASE_PATH) -> FastAPI:
                         now,
                         now,
                     ),
-                )
+                ).fetchone()
+
+                if payment is None:
+                    existing = connection.execute(
+                        "SELECT * FROM payments WHERE idempotency_key = %s",
+                        (key,),
+                    ).fetchone()
+                    if existing is None:
+                        raise RuntimeError(
+                            "payment idempotency conflict without an existing row"
+                        )
+                    if (
+                        existing["amount_minor"] != request.amount_minor
+                        or existing["currency"] != request.currency
+                    ):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="Idempotency-Key was already used with different payment details",
+                        )
+                    response.status_code = (
+                        status.HTTP_202_ACCEPTED
+                        if existing["status"] == "pending"
+                        else status.HTTP_200_OK
+                    )
+                    return PaymentResponse(**dict(existing))
+
                 connection.execute(
                     """
                     INSERT INTO payment_events (payment_id, status, occurred_at, detail)
-                    VALUES (?, 'pending', ?, 'payment accepted')
+                    VALUES (%s, 'pending', %s, 'payment accepted')
                     """,
                     (payment_id, now),
                 )
-                payment = connection.execute(
-                    "SELECT * FROM payments WHERE id = ?",
-                    (payment_id,),
-                ).fetchone()
-                connection.commit()
-        except sqlite3.Error as error:
+        except psycopg.Error as error:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="could not save payment",
@@ -162,9 +160,9 @@ def create_app(database_path: str | Path = DEFAULT_DATABASE_PATH) -> FastAPI:
 
     @app.get("/payments/{payment_id}", response_model=PaymentResponse)
     def get_payment(payment_id: str) -> PaymentResponse:
-        with connect(app.state.database_path) as connection:
+        with connect(app.state.database_url) as connection:
             payment = connection.execute(
-                "SELECT * FROM payments WHERE id = ?",
+                "SELECT * FROM payments WHERE id = %s",
                 (payment_id,),
             ).fetchone()
         if payment is None:
@@ -176,9 +174,9 @@ def create_app(database_path: str | Path = DEFAULT_DATABASE_PATH) -> FastAPI:
         response_model=list[PaymentEventResponse],
     )
     def get_payment_events(payment_id: str) -> list[PaymentEventResponse]:
-        with connect(app.state.database_path) as connection:
+        with connect(app.state.database_url) as connection:
             exists = connection.execute(
-                "SELECT 1 FROM payments WHERE id = ?",
+                "SELECT 1 FROM payments WHERE id = %s",
                 (payment_id,),
             ).fetchone()
             if exists is None:
@@ -190,7 +188,7 @@ def create_app(database_path: str | Path = DEFAULT_DATABASE_PATH) -> FastAPI:
                 """
                 SELECT status, occurred_at, detail
                 FROM payment_events
-                WHERE payment_id = ?
+                WHERE payment_id = %s
                 ORDER BY id
                 """,
                 (payment_id,),
